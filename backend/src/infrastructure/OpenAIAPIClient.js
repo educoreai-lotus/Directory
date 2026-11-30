@@ -18,6 +18,50 @@ class OpenAIAPIClient {
   }
 
   /**
+   * Permanent provider failures that must not be retried (structured codes preferred).
+   * Ambiguous message-only "quota"/"billing" text is NOT treated as permanent.
+   */
+  isPermanentOpenAIError(statusCode, errorData) {
+    if (statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 404) {
+      return true;
+    }
+
+    const code = errorData?.error?.code;
+    const type = errorData?.error?.type;
+    const permanentCodes = new Set([
+      'credit_balance_exhausted',
+      'insufficient_quota',
+      'organization_spend_limit_exceeded',
+      'project_spend_limit_exceeded',
+      'organization_usage_limit_exceeded'
+    ]);
+
+    if (code && permanentCodes.has(code)) {
+      return true;
+    }
+    // Structured type from OpenAI billing/quota responses (not message substring matching)
+    if (type === 'insufficient_quota') {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Temporary rate-limit signals that use the existing 1s / 2s backoff.
+   * Permanent billing/quota codes are excluded even when status is 429.
+   */
+  isTemporaryRateLimitError(statusCode, errorData, errorMessage) {
+    if (this.isPermanentOpenAIError(statusCode, errorData)) {
+      return false;
+    }
+    if (statusCode === 429) {
+      return true;
+    }
+    const msg = (errorMessage || '').toLowerCase();
+    return msg.includes('rate limit');
+  }
+
+  /**
    * Generate professional bio from LinkedIn, GitHub, CV PDF, and Manual form data
    * @param {Object} linkedinData - LinkedIn profile data (optional)
    * @param {Object} githubData - GitHub profile data (optional)
@@ -38,13 +82,14 @@ class OpenAIAPIClient {
 
     const prompt = this.buildBioPrompt(linkedinData, githubData, employeeBasicInfo, mergedData);
     const requestBody = {
-      model: 'gpt-4-turbo',
+      model: 'gpt-6-luna',
       messages: [{
         role: 'user',
         content: prompt
       }],
       temperature: 0.7,
-      max_tokens: 500
+      reasoning_effort: 'none',
+      max_completion_tokens: 500
     };
     
     console.log('[OpenAIAPIClient] ========== FULL REQUEST DETAILS ==========');
@@ -61,7 +106,7 @@ class OpenAIAPIClient {
     
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
-        const model = 'gpt-4-turbo';
+        const model = 'gpt-6-luna';
         const apiUrl = `${this.baseUrl}/chat/completions`;
         
         if (attempt === 0) {
@@ -133,29 +178,29 @@ class OpenAIAPIClient {
           console.error('[OpenAIAPIClient] Request made but no response received');
         }
         
-        // Check if it's a rate limit error (429) or quota exceeded
-        const isRateLimit = statusCode === 429 || 
-                           errorMessage?.toLowerCase().includes('rate limit') ||
-                           errorMessage?.toLowerCase().includes('quota') ||
-                           errorMessage?.toLowerCase().includes('insufficient_quota') ||
-                           errorMessage?.toLowerCase().includes('billing');
-        
-        if (isRateLimit) {
+        if (this.isPermanentOpenAIError(statusCode, errorData)) {
+          console.error('[OpenAIAPIClient] ❌ Permanent provider error — fail fast (no retry)');
+          throw new Error(`Failed to generate bio: ${errorMessage}`);
+        }
+
+        const isTemporaryRateLimit = this.isTemporaryRateLimitError(statusCode, errorData, errorMessage);
+
+        if (isTemporaryRateLimit) {
           console.error('[OpenAIAPIClient] ⚠️  RATE LIMIT DETECTED');
-          console.error('[OpenAIAPIClient] Model used: gpt-4-turbo');
+          console.error('[OpenAIAPIClient] Model used: gpt-6-luna');
           console.error('[OpenAIAPIClient] API Key plan: Check OPENAI_API_KEY in Railway (check billing/quota limits)');
           console.error('[OpenAIAPIClient] Request size:', JSON.stringify(requestBody).length, 'bytes');
         }
-        
-        if (isRateLimit && attempt < maxRetries - 1) {
-          // Exponential backoff: 2^attempt seconds (2s, 4s, 8s)
+
+        if (isTemporaryRateLimit && attempt < maxRetries - 1) {
+          // Exponential backoff: 2^attempt * 1000 ms → 1s (attempt 0), 2s (attempt 1)
           const delay = Math.pow(2, attempt) * 1000;
           console.warn(`[OpenAIAPIClient] ⚠️  Rate limit hit (attempt ${attempt + 1}/${maxRetries}), retrying in ${delay/1000}s...`);
           await new Promise(resolve => setTimeout(resolve, delay));
           continue; // Retry
         }
-        
-        // If not rate limit or last attempt, throw error
+
+        // Recoverable / unclassified: preserve immediate retries up to maxRetries
         if (attempt === maxRetries - 1) {
           console.error(`[OpenAIAPIClient] ❌ All ${maxRetries} attempts failed`);
           throw new Error(`Failed to generate bio after ${maxRetries} attempts: ${errorMessage}`);
@@ -191,13 +236,14 @@ class OpenAIAPIClient {
     
     const prompt = this.buildProjectSummariesPrompt(repositories);
     const requestBody = {
-      model: 'gpt-3.5-turbo',
+      model: 'gpt-6-luna',
       messages: [{
         role: 'user',
         content: prompt
       }],
       temperature: 0.7,
-      max_tokens: 4000
+      reasoning_effort: 'none',
+      max_completion_tokens: 4000
     };
     
     console.log('[OpenAIAPIClient] ========== FULL REQUEST DETAILS ==========');
@@ -213,7 +259,7 @@ class OpenAIAPIClient {
     
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
-        const model = 'gpt-3.5-turbo';
+        const model = 'gpt-6-luna';
         const apiUrl = `${this.baseUrl}/chat/completions`;
         
         if (attempt === 0) {
@@ -263,35 +309,35 @@ class OpenAIAPIClient {
         const statusCode = error.response?.status;
         const errorMessage = errorData?.error?.message || error.message;
         
-        // Check if it's a rate limit error (429) or quota exceeded
-        const isRateLimit = statusCode === 429 || 
-                           errorMessage?.toLowerCase().includes('rate limit') ||
-                           errorMessage?.toLowerCase().includes('quota') ||
-                           errorMessage?.toLowerCase().includes('insufficient_quota') ||
-                           errorMessage?.toLowerCase().includes('billing');
-        
-        if (isRateLimit && attempt < maxRetries - 1) {
-          // Exponential backoff: 2^attempt seconds (2s, 4s, 8s)
-          const delay = Math.pow(2, attempt) * 1000;
-          console.warn(`[OpenAIAPIClient] ⚠️  Rate limit hit (attempt ${attempt + 1}/${maxRetries}), retrying in ${delay/1000}s...`);
-          await new Promise(resolve => setTimeout(resolve, delay));
-          continue; // Retry
-        }
-        
-        // If not rate limit or last attempt, log and throw
         console.error('[OpenAIAPIClient] ========== API ERROR ==========');
         console.error(`[OpenAIAPIClient] Attempt: ${attempt + 1}/${maxRetries}`);
         console.error('[OpenAIAPIClient] Status code:', statusCode);
         console.error('[OpenAIAPIClient] Error message:', errorMessage);
         console.error('[OpenAIAPIClient] Full error data:', JSON.stringify(errorData, null, 2));
-        
-        if (isRateLimit) {
+
+        if (this.isPermanentOpenAIError(statusCode, errorData)) {
+          console.error('[OpenAIAPIClient] ❌ Permanent provider error — fail fast (no retry)');
+          throw new Error(`Failed to generate project summaries: ${errorMessage}`);
+        }
+
+        const isTemporaryRateLimit = this.isTemporaryRateLimitError(statusCode, errorData, errorMessage);
+
+        if (isTemporaryRateLimit) {
           console.error('[OpenAIAPIClient] ⚠️  RATE LIMIT DETECTED');
-          console.error('[OpenAIAPIClient] Model used: gpt-3.5-turbo');
+          console.error('[OpenAIAPIClient] Model used: gpt-6-luna');
           console.error('[OpenAIAPIClient] API Key plan: Check OPENAI_API_KEY in Railway (check billing/quota limits)');
           console.error('[OpenAIAPIClient] Request size:', JSON.stringify(requestBody).length, 'bytes');
         }
-        
+
+        if (isTemporaryRateLimit && attempt < maxRetries - 1) {
+          // Exponential backoff: 2^attempt * 1000 ms → 1s (attempt 0), 2s (attempt 1)
+          const delay = Math.pow(2, attempt) * 1000;
+          console.warn(`[OpenAIAPIClient] ⚠️  Rate limit hit (attempt ${attempt + 1}/${maxRetries}), retrying in ${delay/1000}s...`);
+          await new Promise(resolve => setTimeout(resolve, delay));
+          continue; // Retry
+        }
+
+        // Recoverable / unclassified: preserve immediate retries up to maxRetries
         if (attempt === maxRetries - 1) {
           throw new Error(`Failed to generate project summaries after ${maxRetries} attempts: ${errorMessage}`);
         }
@@ -439,8 +485,9 @@ class OpenAIAPIClient {
     }
     
     // TASK: Define what the AI needs to do
+    // Candidate A+: preserve all business requirements; reduce only genuine static duplication.
     prompt += `TASK:\n`;
-    prompt += `Your task is to create a professional, compelling bio that:\n`;
+    prompt += `Create a professional, compelling bio that:\n`;
     prompt += `1. Synthesizes information from all available sources (LinkedIn professional experience, GitHub technical expertise, CV PDF data, and Manual form data)\n`;
     prompt += `2. Highlights the employee's professional background, technical skills, and past achievements\n`;
     prompt += `3. Describes their current role and responsibilities at ${companyName}\n`;
@@ -472,10 +519,11 @@ class OpenAIAPIClient {
     
     prompt += `- Write in third person using "${pronoun}" and "${possessive}" as the pronoun (e.g., "${name} is a...", "${pronoun.charAt(0).toUpperCase() + pronoun.slice(1)} has...", "${pronoun.charAt(0).toUpperCase() + pronoun.slice(1)} specializes in...")\n`;
     prompt += `- Length: 2-3 sentences, maximum 150 words (keep it concise and general)\n`;
-    prompt += `- Tone: Professional, confident, and engaging\n`;
-    prompt += `- Content: Provide a general overview synthesizing information from LinkedIn (basic profile info, headline) and GitHub (repositories, languages, contributions) to create a unique, personalized bio\n`;
-    prompt += `- Style: Use active voice, keep it general and concise - avoid excessive detail\n`;
-    prompt += `- Personalization: Make it unique to this person - reference key technologies or general expertise from their GitHub data, but keep it brief\n`;
+    // Tone + Style combined once: professional/confident/engaging, active voice, avoid excessive detail
+    // (Length already requires concise and general)
+    prompt += `- Tone: Professional, confident, and engaging; use active voice; avoid excessive detail\n`;
+    // Content + Personalization combined once: LinkedIn/GitHub synthesis, unique/personalized, GitHub technologies brief
+    prompt += `- Content: Provide a unique, personalized general overview synthesizing information from LinkedIn (basic profile info, headline) and GitHub (repositories, languages, contributions); reference key technologies or general expertise from their GitHub data, but keep it brief\n`;
     prompt += `- Restrictions: Do NOT include personal contact information, email addresses, URLs, or social media handles\n`;
     prompt += `- CRITICAL: Do NOT mention the employee's future goals, target role, growth steps, or what the company expects them to achieve. The Bio should ONLY describe their existing professional background, past experience, technical expertise, and current responsibilities. It should read like a professional summary of who they are — not where they are going.\n`;
     prompt += `- Format: Return ONLY the bio text, no markdown, no code blocks, no explanations, no additional formatting\n\n`;
@@ -491,12 +539,12 @@ class OpenAIAPIClient {
    */
   buildProjectSummariesPrompt(repositories) {
     // ROLE: Define AI's role
+    // Candidate A: preserve all business requirements; reduce only genuine static duplication.
     let prompt = `You are a technical documentation AI assistant specializing in creating clear, professional project summaries for software repositories.\n\n`;
     
-    // CONTEXT: Explain the purpose
+    // CONTEXT: Explain the purpose (profile + expertise combined once)
     prompt += `CONTEXT:\n`;
-    prompt += `You are creating project summaries for an employee's GitHub repositories to showcase their technical contributions and expertise.\n`;
-    prompt += `These summaries will appear on the employee's professional profile.\n\n`;
+    prompt += `Create project summaries for an employee's GitHub repositories to showcase their technical contributions and expertise on the employee's professional profile.\n\n`;
     
     // DATA: Repository information
     prompt += `REPOSITORY DATA:\n`;
@@ -520,19 +568,18 @@ class OpenAIAPIClient {
     // TASK: Define what the AI needs to do
     prompt += `TASK:\n`;
     prompt += `For EACH repository listed above, create a UNIQUE, concise, professional summary that:\n`;
-    prompt += `1. Describes the SPECIFIC project's purpose and main functionality (use the repository description, language, and name to understand what it does)\n`;
-    prompt += `2. Highlights the SPECIFIC technologies, frameworks, or tools used (mention the primary language and any frameworks if evident from the name/description)\n`;
+    prompt += `1. Describes THIS SPECIFIC project's purpose and main functionality (use the repository description, language, and name)\n`;
+    prompt += `2. Highlights the SPECIFIC technologies, frameworks, or tools used (primary language and any frameworks evident from the name/description)\n`;
     prompt += `3. Explains the business value or technical significance of THIS SPECIFIC project\n`;
     prompt += `4. For forked repositories, notes that it's a contribution to an existing project and what the contribution adds\n`;
-    prompt += `5. Make each summary UNIQUE - do not use generic descriptions. Reference specific details from the repository data above\n\n`;
+    prompt += `5. Remains UNIQUE — do not use generic descriptions; reference specific details from the repository data above\n\n`;
     
     // OUTPUT REQUIREMENTS: Format specifications
+    // Tone + length combined; Content + Uniqueness combined; JSON field requirement unchanged (no "fields only")
     prompt += `OUTPUT REQUIREMENTS:\n`;
     prompt += `- Return a valid JSON array with objects containing "repository_name" and "summary" fields\n`;
-    prompt += `- Each summary: 2-3 sentences, maximum 200 words\n`;
-    prompt += `- Tone: Professional, technical, and suitable for a work profile\n`;
-    prompt += `- Content: Focus on what THIS SPECIFIC project does, why it matters, and key technologies used\n`;
-    prompt += `- Uniqueness: Each summary must be different - reference the repository name, description, language, and other specific details\n`;
+    prompt += `- Each summary: 2-3 sentences, maximum 200 words; professional, technical, and suitable for a work profile\n`;
+    prompt += `- Content: Focus on what THIS SPECIFIC project does, why it matters, and key technologies used; each summary must be different — reference the repository name, description, language, and other specific details\n`;
     prompt += `- Format: Valid JSON only, no markdown code blocks, no explanations, no additional text\n`;
     prompt += `- Example format: [{"repository_name": "project-name", "summary": "Unique professional description specific to this project..."}]\n\n`;
     
@@ -557,13 +604,14 @@ class OpenAIAPIClient {
 
     const prompt = this.buildValuePropositionPrompt(employeeBasicInfo);
     const requestBody = {
-      model: 'gpt-4-turbo',
+      model: 'gpt-6-luna',
       messages: [{
         role: 'user',
         content: prompt
       }],
       temperature: 0.7,
-      max_tokens: 300
+      reasoning_effort: 'none',
+      max_completion_tokens: 300
     };
     
     console.log('[OpenAIAPIClient] ========== FULL REQUEST DETAILS ==========');
@@ -577,7 +625,7 @@ class OpenAIAPIClient {
     
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
-        const model = 'gpt-4-turbo';
+        const model = 'gpt-6-luna';
         const apiUrl = `${this.baseUrl}/chat/completions`;
         
         if (attempt === 0) {
@@ -633,29 +681,29 @@ class OpenAIAPIClient {
         console.error('[OpenAIAPIClient] Error message:', errorMessage);
         console.error('[OpenAIAPIClient] Full error data:', JSON.stringify(errorData, null, 2));
         
-        // Check if it's a rate limit error (429) or quota exceeded
-        const isRateLimit = statusCode === 429 || 
-                           errorMessage?.toLowerCase().includes('rate limit') ||
-                           errorMessage?.toLowerCase().includes('quota') ||
-                           errorMessage?.toLowerCase().includes('insufficient_quota') ||
-                           errorMessage?.toLowerCase().includes('billing');
-        
-        if (isRateLimit) {
+        if (this.isPermanentOpenAIError(statusCode, errorData)) {
+          console.error('[OpenAIAPIClient] ❌ Permanent provider error — fail fast (no retry)');
+          throw new Error(`Failed to generate value proposition: ${errorMessage}`);
+        }
+
+        const isTemporaryRateLimit = this.isTemporaryRateLimitError(statusCode, errorData, errorMessage);
+
+        if (isTemporaryRateLimit) {
           console.error('[OpenAIAPIClient] ⚠️  RATE LIMIT DETECTED');
-          console.error('[OpenAIAPIClient] Model used: gpt-4-turbo');
+          console.error('[OpenAIAPIClient] Model used: gpt-6-luna');
           console.error('[OpenAIAPIClient] API Key plan: Check OPENAI_API_KEY in Railway (check billing/quota limits)');
           console.error('[OpenAIAPIClient] Request size:', JSON.stringify(requestBody).length, 'bytes');
         }
-        
-        if (isRateLimit && attempt < maxRetries - 1) {
-          // Exponential backoff: 2^attempt seconds (2s, 4s, 8s)
+
+        if (isTemporaryRateLimit && attempt < maxRetries - 1) {
+          // Exponential backoff: 2^attempt * 1000 ms → 1s (attempt 0), 2s (attempt 1)
           const delay = Math.pow(2, attempt) * 1000;
           console.warn(`[OpenAIAPIClient] ⚠️  Rate limit hit (attempt ${attempt + 1}/${maxRetries}), retrying in ${delay/1000}s...`);
           await new Promise(resolve => setTimeout(resolve, delay));
           continue; // Retry
         }
-        
-        // If not rate limit or last attempt, throw error
+
+        // Recoverable / unclassified: preserve immediate retries up to maxRetries
         if (attempt === maxRetries - 1) {
           console.error(`[OpenAIAPIClient] ❌ All ${maxRetries} attempts failed`);
           throw new Error(`Failed to generate value proposition after ${maxRetries} attempts: ${errorMessage}`);
@@ -669,12 +717,14 @@ class OpenAIAPIClient {
 
   /**
    * Build prompt for value proposition generation
+   * Candidate A+: preserve all business requirements; reduce only genuine duplication.
    */
   buildValuePropositionPrompt(employeeBasicInfo) {
     const name = employeeBasicInfo?.full_name || 'the employee';
     const currentRole = employeeBasicInfo?.current_role_in_company || 'their current role';
     const targetRole = employeeBasicInfo?.target_role_in_company || null;
     const companyName = employeeBasicInfo?.company_name || 'the company';
+    const hasProgression = !!(targetRole && targetRole !== currentRole);
     
     let prompt = `You are a professional HR and career development AI assistant specializing in creating value propositions for employee career progression.\n\n`;
     
@@ -682,38 +732,35 @@ class OpenAIAPIClient {
     prompt += `You are creating a value proposition statement for ${name}.\n`;
     prompt += `- Company: ${companyName}\n`;
     prompt += `- Current Role: ${currentRole}\n`;
-    if (targetRole && targetRole !== currentRole) {
+    if (hasProgression) {
       prompt += `- Target Role: ${targetRole}\n`;
     } else {
       prompt += `- Target Role: Same as current role (no career progression planned)\n`;
     }
     prompt += `\n`;
     
+    // Tone requirements combined once: professional, encouraging, clear, motivating, concise, profile-suitable
     prompt += `TASK:\n`;
-    prompt += `Create a professional, concise value proposition statement that:\n`;
-    if (targetRole && targetRole !== currentRole) {
-      prompt += `1. Opens with a strategic contribution statement (e.g., "${name} plays a key role in...", "In their current position at ${companyName}, ${name} contributes to...", "${name} supports the success of ${companyName} through...") - do NOT start with "currently works as"\n`;
+    prompt += `Create a professional, concise, clear, motivating, and encouraging value proposition statement suitable for display on an employee profile that:\n`;
+    prompt += `1. Opens with a strategic contribution statement (e.g., "${name} plays a key role in...", "In their current position at ${companyName}, ${name} contributes to...", "${name} supports the success of ${companyName} through...") - do NOT start with "currently works as"\n`;
+    if (hasProgression) {
       prompt += `2. States that ${name} will be upgraded to work as ${targetRole}\n`;
-      prompt += `3. Explains the value ${name} brings to ${companyName} and their potential impact in the target role\n`;
+      prompt += `3. Explains the value ${name} brings to ${companyName} and their potential impact in the target role\n\n`;
     } else {
-      prompt += `1. Opens with a strategic contribution statement (e.g., "${name} plays a key role in...", "In their current position at ${companyName}, ${name} contributes to...", "${name} supports the success of ${companyName} through...") - do NOT start with "currently works as"\n`;
       prompt += `2. Notes that ${name} is continuing in their current role\n`;
-      prompt += `3. Explains the value ${name} brings to ${companyName} in their current role and their organizational impact\n`;
+      prompt += `3. Explains the value ${name} brings to ${companyName} in their current role and their organizational impact\n\n`;
     }
-    prompt += `4. Is written in a professional, encouraging tone\n`;
-    prompt += `5. Is suitable for display on an employee profile\n\n`;
     
     prompt += `OUTPUT REQUIREMENTS:\n`;
     prompt += `- Length: 2-3 sentences, maximum 150 words\n`;
     prompt += `- Format: Plain text, no markdown, no code blocks, no bullet points\n`;
-    prompt += `- Tone: Professional, clear, and motivating\n`;
-    prompt += `- Structure: Start with a strategic contribution statement (not "currently works as"), mention target role (if different), then explain the value they bring\n`;
-    if (targetRole && targetRole !== currentRole) {
+    prompt += `- Structure: strategic contribution opening (not "currently works as"), then ${hasProgression ? 'target-role upgrade and organizational value/impact' : 'continued current role and organizational value/impact'}\n`;
+    if (hasProgression) {
       prompt += `- Example format: "${name} plays a key role in [strategic area] at ${companyName}. ${name} will be upgraded to work as ${targetRole}, where they will bring [value/impact] to the organization."\n`;
     } else {
       prompt += `- Example format: "In their current position at ${companyName}, ${name} contributes to [strategic area] and brings [value/impact] to the organization."\n`;
     }
-    prompt += `- CRITICAL: Do NOT repeat elements from the Bio such as career history, technical skills, GitHub details, or LinkedIn data. Do NOT describe the employee's background or responsibilities. The Value Proposition must focus ONLY on future potential, organizational impact, and the employee's development path — not their past. This section should describe their future trajectory inside the company and the value they bring to the organization.\n\n`;
+    prompt += `- CRITICAL: Do NOT repeat Bio content: career history, technical skills, GitHub details, or LinkedIn data. Do NOT describe the employee's background or responsibilities. Focus ONLY on future potential, organizational impact, the employee's development path, and their future trajectory inside the company — the value they bring to the organization, not their past.\n\n`;
     
     prompt += `Now generate a value proposition statement for ${name}:\n`;
     

@@ -6,6 +6,11 @@ const fs = require('fs');
 const path = require('path');
 const config = require('../config');
 
+/** Module-level caches for successfully loaded immutable schema artifacts only. */
+let cachedSqlMigration = null; // { content: string } | null when not yet successfully loaded
+let cachedJsonMigration = null; // { content: string } | null when not yet successfully loaded
+let cachedBusinessRules = null;
+
 class AIQueryGenerator {
   constructor() {
     this.apiKey = config.openai?.apiKey || process.env.OPENAI_API_KEY;
@@ -21,25 +26,37 @@ class AIQueryGenerator {
   }
 
   /**
-   * Load migration files to provide schema context to AI
+   * Load migration files to provide schema context to AI.
+   * Caches only successful reads; failed reads are not cached.
    * @returns {string} Migration file content
    */
   loadMigrationFiles() {
+    if (cachedSqlMigration) {
+      return cachedSqlMigration.content;
+    }
+
     try {
       const migrationPath = path.join(__dirname, '../../database/migrations/001_initial_schema.sql');
       const migrationContent = fs.readFileSync(migrationPath, 'utf8');
+      cachedSqlMigration = { content: migrationContent };
       return migrationContent;
     } catch (error) {
       console.error('[AIQueryGenerator] Error loading migration files:', error);
+      // Do not cache failed reads
       return '';
     }
   }
 
   /**
-   * Load migration JSON file from multiple possible paths
+   * Load migration JSON file from multiple possible paths.
+   * Caches only successful reads; misses/failures are not cached.
    * @returns {string} Migration JSON content or empty string if not found
    */
   loadMigrationJson() {
+    if (cachedJsonMigration) {
+      return cachedJsonMigration.content;
+    }
+
     // Try multiple possible paths for migration JSON
     const possiblePaths = [
       path.join(__dirname, '../../migrations/directory-migration.json'),
@@ -54,17 +71,71 @@ class AIQueryGenerator {
         if (fs.existsSync(migrationJsonPath)) {
           const content = fs.readFileSync(migrationJsonPath, 'utf8');
           console.log('[AIQueryGenerator] ✅ Loaded migration JSON from:', migrationJsonPath);
+          cachedJsonMigration = { content };
           return content;
         }
       } catch (error) {
-        // Continue to next path
+        // Continue to next path — do not cache partial failures
         continue;
       }
     }
     
     console.warn('[AIQueryGenerator] ⚠️  Migration JSON file not found in any of these paths:');
     possiblePaths.forEach(p => console.warn('  -', p));
+    // Do not cache miss
     return '';
+  }
+
+  /**
+   * Shared Chat Completions request (gpt-6-luna enrichment pattern).
+   * @param {string} prompt
+   * @param {number} maxCompletionTokens
+   * @param {string} logLabel
+   * @returns {Promise<string>} Raw model text
+   */
+  async postChatCompletion(prompt, maxCompletionTokens, logLabel) {
+    const requestBody = {
+      model: 'gpt-6-luna',
+      messages: [{
+        role: 'user',
+        content: prompt
+      }],
+      temperature: 0.3,
+      reasoning_effort: 'none',
+      max_completion_tokens: maxCompletionTokens
+    };
+
+    console.log(`[AIQueryGenerator] ========== ${logLabel} ==========`);
+    console.log('[AIQueryGenerator] Prompt length:', prompt.length, 'characters');
+    console.log('[AIQueryGenerator] Request body size:', JSON.stringify(requestBody).length, 'bytes');
+
+    const apiUrl = `${this.baseUrl}/chat/completions`;
+    const response = await axios.post(
+      apiUrl,
+      requestBody,
+      {
+        headers: {
+          'Authorization': `Bearer ${this.apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        timeout: 30000
+      }
+    );
+
+    console.log('[AIQueryGenerator] ========== API RESPONSE ==========');
+    console.log('[AIQueryGenerator] Status:', response.status, response.statusText);
+    console.log('[AIQueryGenerator] Response has choices:', !!response.data?.choices);
+
+    const generatedText = response.data?.choices?.[0]?.message?.content?.trim();
+    if (!generatedText) {
+      console.error('[AIQueryGenerator] ❌ No SQL query in response');
+      console.error('[AIQueryGenerator] Response data:', JSON.stringify(response.data, null, 2));
+      throw new Error('No SQL query generated from OpenAI API');
+    }
+
+    console.log('[AIQueryGenerator] ✅ Generated text received, length:', generatedText.length, 'characters');
+    console.log('[AIQueryGenerator] Generated text preview (first 300 chars):', generatedText.substring(0, 300));
+    return generatedText;
   }
 
   /**
@@ -81,56 +152,10 @@ class AIQueryGenerator {
 
     try {
       const migrationContent = this.loadMigrationFiles();
-      
-      // Build prompt for AI
       const prompt = this.buildPrompt(payload, responseTemplate, requesterService, migrationContent);
 
-      // Build OpenAI request
-      const requestBody = {
-        model: 'gpt-4-turbo', // Using gpt-4-turbo for better SQL generation
-        messages: [{
-          role: 'user',
-          content: prompt
-        }],
-        temperature: 0.3, // Lower temperature for more deterministic SQL queries
-        max_tokens: 2000 // SQL queries can be long, especially with JOINs
-      };
-
-      console.log('[AIQueryGenerator] ========== GENERATING SQL QUERY ==========');
       console.log('[AIQueryGenerator] Requester service:', requesterService);
-      console.log('[AIQueryGenerator] Prompt length:', prompt.length, 'characters');
-      console.log('[AIQueryGenerator] Request body size:', JSON.stringify(requestBody).length, 'bytes');
-
-      // Call OpenAI API
-      const apiUrl = `${this.baseUrl}/chat/completions`;
-      const response = await axios.post(
-        apiUrl,
-        requestBody,
-        {
-          headers: {
-            'Authorization': `Bearer ${this.apiKey}`,
-            'Content-Type': 'application/json'
-          },
-          timeout: 30000
-        }
-      );
-
-      console.log('[AIQueryGenerator] ========== API RESPONSE ==========');
-      console.log('[AIQueryGenerator] Status:', response.status, response.statusText);
-      console.log('[AIQueryGenerator] Response has choices:', !!response.data?.choices);
-
-      // Extract generated text from OpenAI response
-      const generatedText = response.data?.choices?.[0]?.message?.content?.trim();
-      if (!generatedText) {
-        console.error('[AIQueryGenerator] ❌ No SQL query in response');
-        console.error('[AIQueryGenerator] Response data:', JSON.stringify(response.data, null, 2));
-        throw new Error('No SQL query generated from OpenAI API');
-      }
-
-      console.log('[AIQueryGenerator] ✅ Generated text received, length:', generatedText.length, 'characters');
-      console.log('[AIQueryGenerator] Generated text preview (first 300 chars):', generatedText.substring(0, 300));
-
-      // Extract SQL query from response (AI might add explanations)
+      const generatedText = await this.postChatCompletion(prompt, 2000, 'GENERATING SQL QUERY');
       const sqlQuery = this.extractSQL(generatedText);
 
       console.log('[AIQueryGenerator] ✅ Generated SQL query:', sqlQuery.substring(0, 200) + '...');
@@ -164,38 +189,9 @@ class AIQueryGenerator {
       const migrationContent = this.loadMigrationFiles();
       const prompt = this.buildBatchPrompt(payload, responseTemplate, requesterService, migrationContent, cursor, pageSize);
 
-      const requestBody = {
-        model: 'gpt-4-turbo',
-        messages: [{
-          role: 'user',
-          content: prompt
-        }],
-        temperature: 0.3,
-        max_tokens: 2000
-      };
-
-      console.log('[AIQueryGenerator] ========== GENERATING BATCH SQL QUERY ==========');
       console.log('[AIQueryGenerator] Cursor:', cursor || 'null (first page)');
       console.log('[AIQueryGenerator] Page size:', pageSize);
-
-      const apiUrl = `${this.baseUrl}/chat/completions`;
-      const response = await axios.post(
-        apiUrl,
-        requestBody,
-        {
-          headers: {
-            'Authorization': `Bearer ${this.apiKey}`,
-            'Content-Type': 'application/json'
-          },
-          timeout: 30000
-        }
-      );
-
-      const generatedText = response.data?.choices?.[0]?.message?.content?.trim();
-      if (!generatedText) {
-        throw new Error('No SQL query generated from OpenAI API');
-      }
-
+      const generatedText = await this.postChatCompletion(prompt, 2000, 'GENERATING BATCH SQL QUERY');
       const sqlQuery = this.extractSQL(generatedText);
       console.log('[AIQueryGenerator] ✅ Generated batch SQL query:', sqlQuery.substring(0, 200) + '...');
       return sqlQuery;
@@ -222,32 +218,8 @@ class AIQueryGenerator {
       const migrationContent = this.loadMigrationFiles();
       const prompt = this.buildCountPrompt(payload, responseTemplate, requesterService, migrationContent);
 
-      const requestBody = {
-        model: 'gpt-4-turbo',
-        messages: [{
-          role: 'user',
-          content: prompt
-        }],
-        temperature: 0.3,
-        max_tokens: 1000
-      };
-
-      console.log('[AIQueryGenerator] ========== GENERATING COUNT QUERY ==========');
-
-      const apiUrl = `${this.baseUrl}/chat/completions`;
-      const response = await axios.post(
-        apiUrl,
-        requestBody,
-        {
-          headers: {
-            'Authorization': `Bearer ${this.apiKey}`,
-            'Content-Type': 'application/json'
-          },
-          timeout: 30000
-        }
-      );
-
-      const generatedText = response.data?.choices?.[0]?.message?.content?.trim();
+      const generatedText = await this.postChatCompletion(prompt, 1000, 'GENERATING COUNT QUERY');
+      // Count path historically used a distinct empty-content error string
       if (!generatedText) {
         throw new Error('No COUNT query generated from OpenAI API');
       }
@@ -258,30 +230,27 @@ class AIQueryGenerator {
 
     } catch (error) {
       console.error('[AIQueryGenerator] Error generating COUNT query:', error);
+      // Preserve prior error wrapping; map empty-content from shared helper
+      if (error.message === 'No SQL query generated from OpenAI API') {
+        throw new Error(`Failed to generate COUNT query: No COUNT query generated from OpenAI API`);
+      }
       throw new Error(`Failed to generate COUNT query: ${error.message}`);
     }
   }
 
   /**
    * Build prompt for batch query generation with cursor-based pagination
-   * @param {Object} payload - Request payload
-   * @param {Object} responseTemplate - Response template
-   * @param {string} requesterService - Requester service name
-   * @param {string} migrationContent - Database schema
-   * @param {string|null} cursor - Cursor for pagination
-   * @param {number} pageSize - Page size
-   * @returns {string} Prompt text
    */
   buildBatchPrompt(payload, responseTemplate, requesterService, migrationContent, cursor, pageSize) {
     const migrationJsonContent = this.loadMigrationJson();
-
-    const cursorClause = cursor 
-      ? `WHERE id > $1 ORDER BY id ASC LIMIT ${pageSize}`
-      : `ORDER BY id ASC LIMIT ${pageSize}`;
-
     const businessRules = this.getBusinessRules();
+    const requestJson = JSON.stringify(
+      { requester_service: requesterService, payload, response: responseTemplate },
+      null,
+      2
+    );
 
-    return `You are an AI Query Builder for PostgreSQL. Generate ONLY a SELECT SQL query (no explanations, no markdown).
+    return `PostgreSQL SELECT-only query builder. Output SQL only (no markdown/explanation).
 
 SCHEMA (SQL Migration):
 ${migrationContent}
@@ -290,46 +259,33 @@ SCHEMA (JSON Migration):
 ${migrationJsonContent}
 
 REQUEST:
-${JSON.stringify({ requester_service: requesterService, payload, response: responseTemplate }, null, 2)}
+${requestJson}
 
 ${businessRules}
 
-BATCH PAGINATION REQUIREMENTS:
-- This is a BATCH request with cursor-based pagination
-- Cursor: ${cursor || 'null (first page)'}
-- Page size: ${pageSize} records
-- Use cursor-based pagination: ${cursor ? `WHERE id > '${cursor}'` : 'No cursor (first page)'}
-- Order by primary key (typically 'id') ASC
-- Limit to ${pageSize} records
-- Return all fields needed to fill the response template
+BATCH PAGINATION:
+- Cursor-based pagination; cursor=${cursor || 'null (first page)'}; page_size=${pageSize}
+- ${cursor ? `WHERE id > $1 (cursor='${cursor}')` : 'No cursor WHERE (first page)'}
+- ORDER BY id ASC (or PK); LIMIT ${pageSize}
+- ${cursor ? 'Use $1 for cursor' : 'No cursor parameter'}
+- Include columns needed for the response template; parameterized $n; JOINs as needed; SELECT only.
 
-CRITICAL REQUIREMENTS:
-1. Use parameterized queries with $1, $2, etc. for payload values
-2. ${cursor ? `Use $1 for cursor value: '${cursor}'` : 'No cursor parameter needed (first page)'}
-3. Add ORDER BY id ASC (or appropriate primary key)
-4. Add LIMIT ${pageSize}
-5. ${cursor ? 'Add WHERE id > $1 (or appropriate primary key comparison)' : 'No WHERE clause for cursor (first page)'}
-6. Map response template fields to database columns using business rules
-7. Use proper JOINs when needed
-8. Return ONLY the SQL query, nothing else
-
-Generate the SQL query now:`;
+SQL:`;
   }
 
   /**
    * Build prompt for COUNT query generation
-   * @param {Object} payload - Request payload
-   * @param {Object} responseTemplate - Response template
-   * @param {string} requesterService - Requester service name
-   * @param {string} migrationContent - Database schema
-   * @returns {string} Prompt text
    */
   buildCountPrompt(payload, responseTemplate, requesterService, migrationContent) {
     const migrationJsonContent = this.loadMigrationJson();
-
     const businessRules = this.getBusinessRules();
+    const requestJson = JSON.stringify(
+      { requester_service: requesterService, payload, response: responseTemplate },
+      null,
+      2
+    );
 
-    return `You are an AI Query Builder for PostgreSQL. Generate ONLY a SELECT COUNT SQL query (no explanations, no markdown).
+    return `PostgreSQL SELECT COUNT-only query builder. Output SQL only (no markdown/explanation).
 
 SCHEMA (SQL Migration):
 ${migrationContent}
@@ -338,31 +294,29 @@ SCHEMA (JSON Migration):
 ${migrationJsonContent}
 
 REQUEST:
-${JSON.stringify({ requester_service: requesterService, payload, response: responseTemplate }, null, 2)}
+${requestJson}
 
 ${businessRules}
 
-COUNT QUERY REQUIREMENTS:
-- Generate a SELECT COUNT(*) query
-- Count all records that match the payload filters (if any)
-- Use the same WHERE conditions as the data query (but without cursor or LIMIT)
-- DO NOT use nested aggregate functions (e.g., COUNT(COUNT(*)) or COUNT(json_agg(...)))
-- DO NOT use json_agg, array_agg, or any aggregation functions inside COUNT
-- Simply count the base records: SELECT COUNT(*) FROM table WHERE conditions
-- If the data query uses JOINs, count from the main table only (not aggregated results)
-- Return ONLY the SQL query, nothing else
+COUNT REQUIREMENTS:
+- SELECT COUNT(*) matching payload filters (same WHERE as data query; no cursor/LIMIT)
+- No nested aggregates; no json_agg/array_agg inside COUNT
+- Count base table rows only if JOINs used in data query
+- SELECT only
 
-CRITICAL: The COUNT query must be simple - just COUNT(*) from the base table(s) with WHERE conditions. Do NOT wrap aggregate functions in COUNT.
-
-Generate the COUNT query now:`;
+SQL:`;
   }
 
   /**
-   * Get business rules for query generation
+   * Get business rules for query generation (cached; static content).
    * @returns {string} Business rules text
    */
   getBusinessRules() {
-    return `
+    if (cachedBusinessRules) {
+      return cachedBusinessRules;
+    }
+
+    cachedBusinessRules = `
 BUSINESS RULES:
 1. Field Mappings:
    - user_id → employee_id (employees table)
@@ -419,23 +373,22 @@ BUSINESS RULES:
    - If response template has single object, return single row
    - If response template has array at root, return multiple rows
 `;
+    return cachedBusinessRules;
   }
 
   /**
    * Build prompt for AI query generation
-   * @param {Object} payload - Request payload
-   * @param {Object} responseTemplate - Response template
-   * @param {string} requesterService - Requester service name
-   * @param {string} migrationContent - Database schema
-   * @returns {string} Prompt text
    */
   buildPrompt(payload, responseTemplate, requesterService, migrationContent) {
-    // Load migration JSON for better schema context
     const migrationJsonContent = this.loadMigrationJson();
-
     const businessRules = this.getBusinessRules();
+    const requestJson = JSON.stringify(
+      { requester_service: requesterService, payload, response: responseTemplate },
+      null,
+      2
+    );
 
-    return `You are an AI Query Builder for PostgreSQL. Generate ONLY a SELECT SQL query (no explanations, no markdown).
+    return `PostgreSQL SELECT-only query builder. Output SQL only (no markdown/explanation).
 
 SCHEMA (SQL Migration):
 ${migrationContent}
@@ -444,23 +397,18 @@ SCHEMA (JSON Migration):
 ${migrationJsonContent}
 
 REQUEST:
-${JSON.stringify({ requester_service: requesterService, payload, response: responseTemplate }, null, 2)}
+${requestJson}
 
 ${businessRules}
 
-TASK: Generate a PostgreSQL SELECT query to find data based on payload in the coordinator request and fill the response template fields.
+REQUIREMENTS:
+1. Parameterized $1, $2, … for payload values
+2. Map response template fields to DB columns via business rules
+3. JOINs: employees→companies, departments→companies, teams→departments, employee_roles→employees, employee_teams→employees/teams, employee_managers→employees
+4. Hierarchy: json_agg nested JSON; COALESCE for NULLs
+5. SELECT only; WHERE from payload filters (company_id, employee_id, etc.)
 
-CRITICAL REQUIREMENTS:
-1. Use parameterized queries with $1, $2, etc. for payload values
-2. Map response template fields to database columns using business rules above
-3. Use proper JOINs: employees → companies, departments → companies, teams → departments, employee_roles → employees, employee_teams → employees/teams, employee_managers → employees
-4. For hierarchy structures, use json_agg() to build nested JSON
-5. Handle NULL values with COALESCE() where appropriate
-6. Return ONLY the SQL query, nothing else
-7. Query must start with SELECT
-8. Use proper WHERE clauses based on payload filters (company_id, employee_id, etc.)
-
-Generate the SQL query now:`;
+SQL:`;
   }
 
   /**
@@ -518,5 +466,11 @@ Generate the SQL query now:`;
   }
 }
 
-module.exports = AIQueryGenerator;
+/** Test-only: clear schema/business-rule caches between cases. */
+AIQueryGenerator._resetSchemaCachesForTests = function resetSchemaCachesForTests() {
+  cachedSqlMigration = null;
+  cachedJsonMigration = null;
+  cachedBusinessRules = null;
+};
 
+module.exports = AIQueryGenerator;

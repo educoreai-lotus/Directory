@@ -1,0 +1,86 @@
+{
+  "1_linkedin_github": {
+    "chars": 4646,
+    "utf8": 4648
+  },
+  "2_linkedin_only": {
+    "chars": 2987,
+    "utf8": 2989
+  },
+  "3_github_only": {
+    "chars": 4152,
+    "utf8": 4154
+  },
+  "4_pdf_manual_only": {
+    "chars": 2236,
+    "utf8": 2238
+  },
+  "5_all_four": {
+    "chars": 5222,
+    "utf8": 5224
+  },
+  "6_no_external": {
+    "chars": 2043,
+    "utf8": 2045
+  },
+  "7_empty_arrays": {
+    "chars": 2089,
+    "utf8": 2091
+  },
+  "8_long_truncation": {
+    "chars": 5270,
+    "utf8": 5272
+  },
+  "9_max_repos_skills": {
+    "chars": 5303,
+    "utf8": 5305
+  },
+  "10_duplicate_experience": {
+    "chars": 2925,
+    "utf8": 2927
+  },
+  "11_conflicting": {
+    "chars": 4788,
+    "utf8": 4790
+  },
+  "12_missing_employee": {
+    "chars": 5228,
+    "utf8": 5230
+  },
+  "13_pronoun_she_pattern": {
+    "chars": 2590,
+    "utf8": 2592
+  },
+  "13_pronoun_she_gender": {
+    "chars": 2079,
+    "utf8": 2081
+  },
+  "13_pronoun_she_pronouns": {
+    "chars": 2079,
+    "utf8": 2081
+  },
+  "13_pronoun_he_gender": {
+    "chars": 2076,
+    "utf8": 2078
+  },
+  "13_pronoun_he_pronouns": {
+    "chars": 2076,
+    "utf8": 2078
+  },
+  "13_pronoun_they_default": {
+    "chars": 2084,
+    "utf8": 2086
+  },
+  "13_pronoun_female_pattern_beats_male_gender": {
+    "chars": 2081,
+    "utf8": 2083
+  },
+  "13_pronoun_missing_firstname": {
+    "chars": 2048,
+    "utf8": 2050
+  },
+  "13_pronoun_empty_employee_uses_given": {
+    "chars": 2091,
+    "utf8": 2093
+  }
+}

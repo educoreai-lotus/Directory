@@ -1,0 +1,46 @@
+{
+  "one": {
+    "chars": 2040,
+    "utf8": 2040
+  },
+  "five": {
+    "chars": 3000,
+    "utf8": 3000
+  },
+  "ten": {
+    "chars": 4207,
+    "utf8": 4207
+  },
+  "twenty": {
+    "chars": 6658,
+    "utf8": 6658
+  },
+  "twenty_five": {
+    "chars": 6658,
+    "utf8": 6658
+  },
+  "forked": {
+    "chars": 2409,
+    "utf8": 2409
+  },
+  "missing_optional": {
+    "chars": 1924,
+    "utf8": 1924
+  },
+  "long_descriptions": {
+    "chars": 4226,
+    "utf8": 4226
+  },
+  "similar_names_tech": {
+    "chars": 2536,
+    "utf8": 2536
+  },
+  "private_and_topics": {
+    "chars": 2086,
+    "utf8": 2086
+  },
+  "empty_array": {
+    "chars": 1814,
+    "utf8": 1814
+  }
+}
